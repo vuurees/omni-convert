@@ -1,0 +1,22 @@
+[workspace]
+
+[package]
+name = "omni-convert"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+description = "A small GTK4 GUI for converting image, audio, and text files."
+repository = "https://github.com/vuurees/omni-convert"
+readme = "README.md"
+
+[dependencies]
+gtk = { package = "gtk4", version = "0.11", features = ["v4_10"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+yaml_serde = "0.10"
+toml = "1"
+csv = "1.4"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = "symbols"
