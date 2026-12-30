@@ -1,0 +1,150 @@
+/// Format tables and the rules the text tab uses to choose output formats.
+namespace omni
+
+pub const IMAGE_LABELS: [str; 9] = ["PNG", "JPEG", "WebP", "GIF", "BMP", "TIFF", "ICO", "AVIF", "HEIC"]
+pub const IMAGE_EXTS: [str; 9] = ["png", "jpg", "webp", "gif", "bmp", "tiff", "ico", "avif", "heic"]
+
+pub const AUDIO_LABELS: [str; 7] = ["MP3", "WAV", "FLAC", "OGG Vorbis", "Opus", "M4A (AAC)", "AAC"]
+pub const AUDIO_EXTS: [str; 7] = ["mp3", "wav", "flac", "ogg", "opus", "m4a", "aac"]
+
+pub const DOC_LABELS: [str; 8] = ["TXT", "Markdown", "HTML", "DOCX", "ODT", "RTF", "EPUB", "PDF"]
+pub const DOC_EXTS: [str; 8] = ["txt", "md", "html", "docx", "odt", "rtf", "epub", "pdf"]
+
+pub const DATA_LABELS: [str; 5] = ["JSON", "YAML", "TOML", "CSV", "TSV"]
+pub const DATA_EXTS: [str; 5] = ["json", "yaml", "toml", "csv", "tsv"]
+
+pub struct TextChoice {
+    pub labels: Vec<str> = []
+    pub exts: Vec<str> = []
+    pub error: str = ""
+}
+
+pub fn to_strings(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in xs { out.push(x.clone()) }
+    out
+}
+
+pub fn image_labels() -> Vec<str> { to_strings(IMAGE_LABELS) }
+pub fn image_exts() -> Vec<str> { to_strings(IMAGE_EXTS) }
+pub fn audio_labels() -> Vec<str> { to_strings(AUDIO_LABELS) }
+pub fn audio_exts() -> Vec<str> { to_strings(AUDIO_EXTS) }
+
+/// Lowercase extension without the dot, or an empty string when there is none.
+pub fn ext_of(path: str) -> str {
+    match (try { std.path.extension(path)? }) {
+        .Ok(ext) => std.text.lower(ext),
+        .Err(_) => "",
+    }
+}
+
+pub fn is_data_ext(ext: str) -> bool {
+    ext == "json" || ext == "yaml" || ext == "yml" || ext == "toml" || ext == "csv" || ext == "tsv"
+}
+
+pub fn is_doc_ext(ext: str) -> bool {
+    ext == "txt" || ext == "md" || ext == "markdown" || ext == "html" || ext == "htm"
+        || ext == "docx" || ext == "odt" || ext == "rtf" || ext == "epub" || ext == "pdf"
+}
+
+/// 0 = not a text input, 1 = document, 2 = structured data.
+pub fn text_kind(path: str) -> u64 {
+    let ext = ext_of(path)
+    if is_data_ext(ext) { return 2 }
+    if is_doc_ext(ext) { return 1 }
+    0
+}
+
+/// The text tab's format choices for `path`. A missing tool or an unknown extension
+/// produces an empty list plus a message for the status line.
+pub fn text_choice(path: str, pandoc: bool, pdftotext: bool, pdf_engine: bool) -> TextChoice {
+    let ext = ext_of(path)
+    if ext == "" {
+        return TextChoice { error: "The input has no file extension." }
+    }
+    if ext == "json" || ext == "yaml" || ext == "yml" {
+        return TextChoice {
+            labels: to_strings(DATA_LABELS),
+            exts: to_strings(DATA_EXTS),
+        }
+    }
+    if ext == "toml" {
+        return TextChoice {
+            labels: to_strings(["JSON", "YAML", "TOML"]),
+            exts: to_strings(["json", "yaml", "toml"]),
+        }
+    }
+    if ext == "csv" || ext == "tsv" {
+        return TextChoice {
+            labels: to_strings(["JSON", "YAML", "CSV", "TSV"]),
+            exts: to_strings(["json", "yaml", "csv", "tsv"]),
+        }
+    }
+    if !is_doc_ext(ext) {
+        return TextChoice { error: "Unsupported text input: choose a document or a structured-data format." }
+    }
+    if !pandoc {
+        return TextChoice { error: "Pandoc was not found — install Pandoc to convert documents." }
+    }
+    if ext == "pdf" && !pdftotext {
+        return TextChoice { error: "pdftotext was not found — install Poppler (poppler-utils) to read PDF text." }
+    }
+    let labels: Vec<str> = to_strings(["TXT", "Markdown", "HTML", "DOCX", "ODT", "RTF", "EPUB"])
+    let exts: Vec<str> = to_strings(["txt", "md", "html", "docx", "odt", "rtf", "epub"])
+    if pdf_engine && ext != "pdf" {
+        labels.push("PDF")
+        exts.push("pdf")
+    }
+    TextChoice { labels, exts }
+}
+
+/// A sensible output next to the input. If the target format is the input format,
+/// the suggestion gets ".converted" so Convert does not overwrite the source.
+pub fn default_output(input: str, ext: str) -> str {
+    let first = match (try { std.path.with_extension(input, ext)? }) {
+        .Ok(p) => p,
+        .Err(_) => "${input}.${ext}",
+    }
+    if first == input {
+        let alt = "converted."
+        alt.push(ext)
+        let second = match (try { std.path.with_extension(input, alt)? }) {
+            .Ok(p) => p,
+            .Err(_) => "${input}.${ext}",
+        }
+        return second
+    }
+    first
+}
+
+pub fn page_title(page: u64) -> str {
+    match page { 0 => "Images", 1 => "Audio", _ => "Text & data" }
+}
+
+pub fn page_subtitle(page: u64) -> str {
+    match page {
+        0 => "Convert images with ImageMagick. PNG, JPEG, WebP, GIF, BMP, TIFF, ICO, AVIF and HEIC."
+        1 => "Convert audio with FFmpeg. MP3, WAV, FLAC, OGG Vorbis, Opus, M4A and AAC."
+        _ => "Documents through Pandoc and Poppler; JSON, YAML, TOML, CSV and TSV in Blood."
+    }
+}
+
+pub fn input_placeholder(page: u64) -> str {
+    match page {
+        0 => "Path to an image…",
+        1 => "Path to an audio file…",
+        _ => "Path to a document or data file…",
+    }
+}
+
+pub fn picker_title(page: u64) -> str {
+    match page { 0 => "Choose an image", 1 => "Choose audio", _ => "Choose a text file" }
+}
+
+/// Forces the chosen target extension on a save-dialog path.
+pub fn ensure_ext(path: str, ext: str) -> str {
+    match (try { std.path.with_extension(path, ext)? }) {
+        .Ok(p) => p,
+        .Err(_) => "${path}.${ext}",
+    }
+}

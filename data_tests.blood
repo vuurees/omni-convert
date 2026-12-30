@@ -1,0 +1,60 @@
+namespace omni
+
+test "json yaml toml round trip" {
+    let source = "{\"name\":\"Ada\",\"age\":36,\"tags\":[\"math\",\"code\"],\"active\":true}"
+    let value = parse_data(std.bytes.of_str(source).view_of(), "json")?
+    let yaml = render_data(value, "yaml", "json")?
+    let toml = render_data(value, "toml", "json")?
+    let from_yaml = parse_data(std.bytes.of_str(yaml).view_of(), "yaml")?
+    let from_toml = parse_data(std.bytes.of_str(toml).view_of(), "toml")?
+    let expected = std.json.encode(value)
+    assert std.json.encode(from_yaml) == expected
+    assert std.json.encode(from_toml) == expected
+}
+
+test "csv uses named fields and quotes" {
+    let source = "name,note\nAda,\"a, b\"\nGrace,plain\n"
+    let value = parse_data(std.bytes.of_str(source).view_of(), "csv")?
+    let text = render_data(value, "csv", "csv")?
+    assert text.starts_with("name,note\n")
+    assert text.contains("Ada,\"a, b\"")
+    let json = render_data(value, "json", "csv")?
+    let again = parse_data(std.bytes.of_str(json).view_of(), "json")?
+    assert std.json.encode(again) == std.json.encode(value)
+}
+
+test "yaml aliases and sequences become json" {
+    let source = "base: &b\n  one: 1\n  two: 2\ncopy: *b\nitems:\n  - a\n  - 2\n  - true\n"
+    let value = parse_data(std.bytes.of_str(source).view_of(), "yaml")?
+    let json = std.json.encode(value)
+    assert json.contains("\"copy\":{\"one\":1,\"two\":2}")
+    assert json.contains("\"items\":[\"a\",2,true]")
+}
+
+test "invalid data is refused" {
+    let refused = try { let _ = parse_data(std.bytes.of_str("{oops").view_of(), "json")?; false } catch { _ => true }
+    assert refused
+}
+
+test "toml nested tables and arrays of tables" {
+    let source = "{\"title\":\"demo\",\"server\":{\"host\":\"localhost\",\"port\":8080},\"items\":[{\"a\":1},{\"a\":2}]}"
+    let value = parse_data(std.bytes.of_str(source).view_of(), "json")?
+    let toml = render_data(value, "toml", "json")?
+    assert toml.contains("[server]")
+    assert toml.contains("[[items]]")
+    let back = parse_data(std.bytes.of_str(toml).view_of(), "toml")?
+    assert std.json.encode(back) == std.json.encode(value)
+}
+
+test "toml refuses a top-level array" {
+    let top = parse_data(std.bytes.of_str("[{\"a\":1},{\"a\":2}]").view_of(), "json")?
+    let refused = try { let _ = render_data(top, "toml", "json")?; false } catch { _ => true }
+    assert refused
+}
+
+test "csv merges columns across rows" {
+    let source = "[{\"a\":1,\"b\":2},{\"b\":3,\"c\":4}]"
+    let value = parse_data(std.bytes.of_str(source).view_of(), "json")?
+    let csv = render_data(value, "csv", "json")?
+    assert csv == "a,b,c\n1,2,\n,3,4\n"
+}

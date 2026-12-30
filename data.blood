@@ -1,0 +1,479 @@
+/// Structured text conversion: JSON, YAML, TOML, CSV and TSV.
+/// JSON is the hub; YAML, TOML and CSV are parsed with Blood's own packages.
+namespace omni
+
+pub fn convert_data(input: str, output: str, from_ext: str, to_ext: str) needs { std.sys.Host } fails { ConvertError } {
+    let bytes = try { std.sys.Fs.read(input)? } catch { _ => fail convert_error("Could not read ${input}.") }
+    let raw: [u8] = bytes.view_of()
+    let data: [u8] = if raw.len >= 3u64 && raw[0] == 0xEFu8 && raw[1] == 0xBBu8 && raw[2] == 0xBFu8 {
+        raw[3u64..raw.len]
+    } else {
+        raw
+    }
+    let value = parse_data(data, from_ext)?
+    let rendered = render_data(value, to_ext, from_ext)?
+    let text = if rendered.ends_with("\n") { rendered } else { "${rendered}\n" }
+    try { std.sys.Fs.write(output, std.bytes.of_str(text))? } catch {
+        _ => fail convert_error("Could not write ${output}.")
+    }
+}
+
+fn parse_data(data: [u8], from_ext: str) -> std.json.Value fails { ConvertError } {
+    if from_ext == "json" {
+        return try { std.json.Value.parse_bytes(data)? } catch {
+            _ => fail convert_error("Invalid JSON input.")
+        }
+    }
+    if from_ext == "yaml" || from_ext == "yml" {
+        let doc = try { yaml.Doc.parse_bytes(data)? } catch {
+            _ => fail convert_error("Invalid YAML input.")
+        }
+        return yaml_value(doc)?
+    }
+    if from_ext == "toml" {
+        let table = try { toml.parse_bytes(data)? } catch {
+            _ => fail convert_error("Invalid TOML input.")
+        }
+        let json_text = toml.encode_json(table, false)
+        return try { std.json.Value.parse(json_text)? } catch {
+            _ => fail convert_error("TOML data could not be represented as JSON.")
+        }
+    }
+    if from_ext == "csv" {
+        return parse_delimited(data, false)?
+    }
+    if from_ext == "tsv" {
+        return parse_delimited(data, true)?
+    }
+    fail convert_error("Unsupported structured-data input '.${from_ext}'.")
+}
+
+fn render_data(value: std.json.Value, to_ext: str, from_ext: str) -> str fails { ConvertError } {
+    if to_ext == "json" {
+        return std.json.encode_pretty(value)
+    }
+    if to_ext == "yaml" || to_ext == "yml" {
+        return render_yaml(value)?
+    }
+    if to_ext == "toml" {
+        return render_toml(value)?
+    }
+    if to_ext == "csv" {
+        return render_delimited(value, false)?
+    }
+    if to_ext == "tsv" {
+        return render_delimited(value, true)?
+    }
+    fail convert_error("Unsupported structured-data output '.${to_ext}'.")
+}
+
+// ---------------------------------------------------------------------------
+// YAML input
+
+fn yaml_value(doc: yaml.Doc) -> std.json.Value fails { ConvertError } {
+    let root = doc.root_id()
+    match root {
+        .None => .Null,
+        .Some(root_id) => yaml_node(doc, root_id)?
+    }
+}
+
+fn yaml_key(doc: yaml.Doc, id: yaml.NodeId) -> str fails { ConvertError } {
+    let node = match doc.resolve(id) {
+        .Some(n) => n,
+        .None => fail convert_error("YAML alias could not be resolved.")
+    }
+    if !(doc.kind(node) is .Scalar) {
+        fail convert_error("YAML map keys must be scalars.")
+    }
+    match doc.as_str(node) {
+        .Some(key) => key,
+        .None => fail convert_error("A YAML map key is not valid UTF-8.")
+    }
+}
+
+fn yaml_node(doc: yaml.Doc, id: yaml.NodeId) -> std.json.Value fails { ConvertError } {
+    let node = match doc.resolve(id) {
+        .Some(n) => n,
+        .None => fail convert_error("YAML alias could not be resolved.")
+    }
+    match doc.kind(node) {
+        .Map => {
+            let obj = std.json.object()
+            let pairs = doc.pair_count(node)
+            for i in 0..pairs {
+                let key_node = match doc.at(node, i * 2u64) {
+                    .Some(n) => n,
+                    .None => fail convert_error("A YAML map is missing a key.")
+                }
+                let value_node = match doc.at(node, i * 2u64 + 1u64) {
+                    .Some(n) => n,
+                    .None => fail convert_error("A YAML map is missing a value.")
+                }
+                let key = yaml_key(doc, key_node)?
+                let value = yaml_node(doc, value_node)?
+                obj.push(key, value)
+            }
+            obj.finish()
+        }
+        .Seq => {
+            let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let count = doc.child_count(node)
+            for i in 0..count {
+                let child = match doc.at(node, i) {
+                    .Some(n) => n,
+                    .None => fail convert_error("A YAML sequence is missing an element.")
+                }
+                items.push(yaml_node(doc, child)?)
+            }
+            .List { items }
+        }
+        .Scalar => yaml_scalar(doc, node)?
+        .Doc => fail convert_error("Unexpected nested YAML document.")
+        .Alias => fail convert_error("YAML alias could not be resolved.")
+    }
+}
+
+fn yaml_scalar(doc: yaml.Doc, node: yaml.NodeId) -> std.json.Value fails { ConvertError } {
+    if doc.is_null(node) { return .Null }
+    match doc.as_bool(node) {
+        .Some(value) => return .Bool { value }
+        .None => ()
+    }
+    match doc.as_i64(node) {
+        .Some(value) => return std.json.Value.from_i64(value)
+        .None => ()
+    }
+    match doc.as_u64(node) {
+        .Some(value) => return std.json.Value.from_u64(value)
+        .None => ()
+    }
+    match doc.as_f64(node) {
+        .Some(value) => return std.json.Value.from_f64(value)
+        .None => ()
+    }
+    match doc.as_str(node) {
+        .Some(value) => return .Str { value }
+        .None => fail convert_error("A YAML scalar is not valid UTF-8.")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON -> YAML
+
+fn json_quote(text: str) -> str {
+    let value: std.json.Value = .Str { value: text.clone() }
+    std.json.encode(value)
+}
+
+fn simple_key_text(text: str, allow_leading_digit: bool) -> str {
+    if text.len == 0u64 { return json_quote(text) }
+    for i in 0..text.len {
+        let b = text.byte(i)
+        let alpha = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let digit = b >= 48u8 && b <= 57u8
+        let mark = b == 95u8 || b == 45u8
+        if i == 0u64 && !allow_leading_digit && !alpha && b != 95u8 {
+            return json_quote(text)
+        }
+        if !alpha && !digit && !mark { return json_quote(text) }
+    }
+    if allow_leading_digit { return text.clone() }
+    let lower = std.text.lower(text)
+    if lower == "true" || lower == "false" || lower == "null" || lower == "~" { return json_quote(text) }
+    text.clone()
+}
+
+fn yaml_key_text(text: str) -> str {
+    simple_key_text(text, false)
+}
+
+fn toml_key_text(text: str) -> str {
+    simple_key_text(text, true)
+}
+
+fn json_is_inline(value: std.json.Value) -> bool {
+    if value.is_null() || value.is_bool() || value.is_number() || value.is_str() { return true }
+    if value.is_array() { return value.len() == 0u64 }
+    if value.is_object() { return value.len() == 0u64 }
+    false
+}
+
+fn json_inline(value: std.json.Value) -> str fails { ConvertError } {
+    match value {
+        .Null => "null",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Number { value } => value.text.clone(),
+        .Str { value } => json_quote(value),
+        .List { items } => if items.len() == 0u64 { "[]" } else { fail convert_error("Internal YAML layout error.") },
+        .Object { keys, .. } => if keys.len() == 0u64 { "{}" } else { fail convert_error("Internal YAML layout error.") }
+    }
+}
+
+fn spaces(n: u64) -> str {
+    let s = ""
+    for _ in 0..n { s.push(" ") }
+    s
+}
+
+fn yaml_block(value: std.json.Value, indent: u64) -> str fails { ConvertError } {
+    let pad = spaces(indent)
+    let out = ""
+    match value {
+        .Object { keys, values } => {
+            for i in 0..values.len() {
+                let key = yaml_key_text(keys.get(i).clone())
+                let child = values.get(i)
+                if json_is_inline(child) {
+                    out.push("${pad}${key}: ${json_inline(child)?}\n")
+                } else {
+                    out.push("${pad}${key}:\n")
+                    out.push(yaml_block(child, indent + 2u64)?)
+                }
+            }
+            out
+        }
+        .List { items } => {
+            for i in 0..items.len() {
+                let child = items.get(i)
+                if json_is_inline(child) {
+                    out.push("${pad}- ${json_inline(child)?}\n")
+                } else {
+                    out.push("${pad}-\n")
+                    out.push(yaml_block(child, indent + 2u64)?)
+                }
+            }
+            out
+        }
+        _ => fail convert_error("Internal YAML layout error.")
+    }
+}
+
+fn render_yaml(value: std.json.Value) -> str fails { ConvertError } {
+    if json_is_inline(value) {
+        return "${json_inline(value)?}\n"
+    }
+    yaml_block(value, 0u64)?
+}
+
+// ---------------------------------------------------------------------------
+// JSON -> TOML
+
+fn toml_inline(value: std.json.Value) -> str fails { ConvertError } {
+    match value {
+        .Null => fail convert_error("TOML cannot represent null."),
+        .Bool { value } => if value { "true" } else { "false" },
+        .Number { value } => value.text.clone(),
+        .Str { value } => json_quote(value),
+        .List { items } => {
+            let out = "["
+            for i in 0..items.len() {
+                if i > 0u64 { out.push(", ") }
+                out.push(toml_inline(items.get(i))?)
+            }
+            out.push("]")
+            out
+        }
+        .Object { .. } => fail convert_error("A table cannot appear inside a TOML value; use a [table] section.")
+    }
+}
+
+fn toml_is_table_list(value: std.json.Value) -> bool {
+    match value {
+        .List { items } => {
+            if items.len() == 0u64 { return false }
+            for i in 0..items.len() {
+                if !items.get(i).is_object() { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+fn toml_header(prefix: Vec<str>, array: bool) -> str {
+    let out = if array { "[[" } else { "[" }
+    for i in 0..prefix.len() {
+        if i > 0u64 { out.push(".") }
+        out.push(toml_key_text(prefix[i].clone()))
+    }
+    out.push(if array { "]]\n" } else { "]\n" })
+    out
+}
+
+fn toml_table(value: std.json.Value, prefix: Vec<str>) -> str fails { ConvertError } {
+    let keys: std.json.Value = value
+    match keys {
+        .Object { keys, values } => {
+            let out = ""
+            for i in 0..values.len() {
+                let child = values.get(i)
+                if !child.is_object() && !toml_is_table_list(child) {
+                    let key = toml_key_text(keys.get(i).clone())
+                    out.push("${key} = ${toml_inline(child)?}\n")
+                }
+            }
+            for i in 0..values.len() {
+                let child = values.get(i)
+                if child.is_object() {
+                    let path = prefix.clone()
+                    path.push(keys.get(i).clone())
+                    out.push(toml_header(path.clone(), false))
+                    out.push(toml_table(child, path)?)
+                }
+            }
+            for i in 0..values.len() {
+                let child = values.get(i)
+                if toml_is_table_list(child) {
+                    match child {
+                        .List { items } => {
+                            for j in 0..items.len() {
+                                let path = prefix.clone()
+                                path.push(keys.get(i).clone())
+                                out.push(toml_header(path.clone(), true))
+                                out.push(toml_table(items.get(j), path)?)
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+            }
+            out
+        }
+        _ => fail convert_error("TOML output needs a top-level table (a JSON object).")
+    }
+}
+
+fn render_toml(value: std.json.Value) -> str fails { ConvertError } {
+    if value.is_object() { return toml_table(value, [])? }
+    fail convert_error("TOML output needs a top-level table (a JSON object).")
+}
+
+// ---------------------------------------------------------------------------
+// CSV / TSV
+
+fn parse_delimited(data: [u8], tsv: bool) -> std.json.Value fails { ConvertError } {
+    let opts = if tsv { csv.Options.tsv() } else { csv.Options.rfc4180() }
+    let cur = csv.Cursor.new(csv.bom_len(data), 1u64)
+    let rec = csv.OwnedRecord.new()
+    let first = try { cur.next_record(data, opts, mut rec)? } catch {
+        _ => fail convert_error("Invalid table input.")
+    }
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    if first is .None { return .List { items } }
+
+    let headers: Vec<str> = []
+    for i in 0..rec.len() {
+        let header = std.text.from_utf8_lossy(rec.field(i))
+        let duplicate = false
+        for j in 0..headers.len() {
+            if headers[j] == header { duplicate = true }
+        }
+        if duplicate { fail convert_error("Duplicate table column '${header}'.") }
+        headers.push(header)
+    }
+
+    let row = try { cur.next_record(data, opts, mut rec)? } catch {
+        _ => fail convert_error("Invalid table row.")
+    }
+    while row is .Some {
+        let obj = std.json.object()
+        for i in 0..headers.len() {
+            let field = if i < rec.len() { std.text.from_utf8_lossy(rec.field(i)) } else { "" }
+            obj.push(headers[i].clone(), .Str { value: field })
+        }
+        items.push(obj.finish())
+        row = try { cur.next_record(data, opts, mut rec)? } catch {
+            _ => fail convert_error("Invalid table row.")
+        }
+    }
+    .List { items }
+}
+
+fn table_rows(value: std.json.Value) -> Vec<std.json.Value> fails { ConvertError } {
+    if value.is_object() {
+        let rows: Vec<std.json.Value> = []
+        rows.push(value.clone())
+        return rows
+    }
+    if value.is_array() {
+        let rows: Vec<std.json.Value> = []
+        match value {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let row = items.get(i).clone()
+                    if !row.is_object() { fail convert_error("Table output needs rows of named fields.") }
+                    rows.push(row)
+                }
+            }
+            _ => ()
+        }
+        return rows
+    }
+    fail convert_error("CSV/TSV output needs an object or an array of objects.")
+}
+
+fn object_get(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    try { .Some(value.get(key)?) } catch { _ => .None }
+}
+
+fn csv_cell(value: std.json.Value) -> str {
+    match value {
+        .Null => "",
+        .Str { value } => value.clone(),
+        _ => std.json.encode(value)
+    }
+}
+
+fn csv_escape(field: str, tsv: bool) -> str {
+    let delim = if tsv { "\t" } else { "," }
+    let needs = field.contains(delim) || field.contains("\"") || field.contains("\n") || field.contains("\r")
+    if !needs { return field.clone() }
+    let escaped = std.text.replace(field, "\"", "\"\"")
+    "\"${escaped}\""
+}
+
+fn csv_line(fields: Vec<str>, tsv: bool) -> str {
+    let delim = if tsv { "\t" } else { "," }
+    let out = ""
+    for i in 0..fields.len() {
+        if i > 0u64 { out.push(delim) }
+        out.push(csv_escape(fields[i], tsv))
+    }
+    out.push("\n")
+    out
+}
+
+fn render_delimited(value: std.json.Value, tsv: bool) -> str fails { ConvertError } {
+    let rows = table_rows(value)?
+    let headers: Vec<str> = []
+    for i in 0..rows.len() {
+        match rows[i] {
+            .Object { keys, .. } => {
+                for j in 0..keys.len() {
+                    let key = keys.get(j).clone()
+                    let seen = false
+                    for k in 0..headers.len() {
+                        if headers[k] == key { seen = true }
+                    }
+                    if !seen { headers.push(key) }
+                }
+            }
+            _ => ()
+        }
+    }
+    let out = csv_line(headers, tsv)
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let cells: Vec<str> = []
+        for j in 0..headers.len() {
+            let cell = match object_get(row, headers[j]) {
+                .Some(v) => csv_cell(v),
+                .None => ""
+            }
+            cells.push(cell)
+        }
+        out.push(csv_line(cells, tsv))
+    }
+    out
+}

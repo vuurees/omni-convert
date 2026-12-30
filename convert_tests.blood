@@ -1,0 +1,70 @@
+namespace omni
+
+test "image, audio, document and data conversions" {
+    provide { std.sys.Host } {
+        let tools = detect_tools()
+        let pid = std.sys.Process.pid().to_u64()
+        let base = std.sys.temp_dir()
+        let image_in = std.path.join(base, "omni-blood-${pid}-in.png")
+        let image_out = std.path.join(base, "omni-blood-${pid}-out.jpg")
+        let audio_in = std.path.join(base, "omni-blood-${pid}-in.wav")
+        let audio_out = std.path.join(base, "omni-blood-${pid}-out.opus")
+        let doc_in = std.path.join(base, "omni-blood-${pid}-in.md")
+        let doc_out = std.path.join(base, "omni-blood-${pid}-out.html")
+        let pdf_out = std.path.join(base, "omni-blood-${pid}-out.pdf")
+        let txt_out = std.path.join(base, "omni-blood-${pid}-out.txt")
+        let data_in = std.path.join(base, "omni-blood-${pid}-in.json")
+        let data_out = std.path.join(base, "omni-blood-${pid}-out.yaml")
+        defer { let _ = try std.sys.Fs.remove(image_in) }
+        defer { let _ = try std.sys.Fs.remove(image_out) }
+        defer { let _ = try std.sys.Fs.remove(audio_in) }
+        defer { let _ = try std.sys.Fs.remove(audio_out) }
+        defer { let _ = try std.sys.Fs.remove(doc_in) }
+        defer { let _ = try std.sys.Fs.remove(doc_out) }
+        defer { let _ = try std.sys.Fs.remove(pdf_out) }
+        defer { let _ = try std.sys.Fs.remove(txt_out) }
+        defer { let _ = try std.sys.Fs.remove(data_in) }
+        defer { let _ = try std.sys.Fs.remove(data_out) }
+
+        if tools.magick.len > 0 {
+            let make = std.sys.command(tools.magick.clone())
+            std.sys.arg(mut make, "-size")
+            std.sys.arg(mut make, "32x32")
+            std.sys.arg(mut make, "xc:orange")
+            std.sys.arg(mut make, image_in.clone())
+            run_external(make, "ImageMagick")?
+            convert_file(0u64, image_in.clone(), image_out.clone(), "jpg", tools.clone())?
+            require_file(image_out.clone(), "Output")?
+        }
+
+        if tools.ffmpeg.len > 0 {
+            let make = std.sys.command(tools.ffmpeg.clone())
+            for arg in ["-hide_banner", "-nostdin", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=0.2", "-c:a", "pcm_s16le"] {
+                std.sys.arg(mut make, arg)
+            }
+            std.sys.arg(mut make, audio_in.clone())
+            run_external(make, "FFmpeg")?
+            convert_file(1u64, audio_in.clone(), audio_out.clone(), "opus", tools.clone())?
+            require_file(audio_out.clone(), "Output")?
+        }
+
+        if tools.pandoc.len > 0 {
+            std.sys.Fs.write(doc_in.clone(), std.bytes.of_str("# Hello\n\nThis is Blood.\n"))?
+            convert_file(2u64, doc_in.clone(), doc_out.clone(), "html", tools.clone())?
+            require_file(doc_out.clone(), "Output")?
+            if tools.pdf_engine.len > 0 {
+                convert_file(2u64, doc_in.clone(), pdf_out.clone(), "pdf", tools.clone())?
+                require_file(pdf_out.clone(), "Output")?
+                if tools.pdftotext.len > 0 {
+                    convert_file(2u64, pdf_out.clone(), txt_out.clone(), "txt", tools.clone())?
+                    require_file(txt_out.clone(), "Output")?
+                }
+            }
+        }
+
+        std.sys.Fs.write(data_in.clone(), std.bytes.of_str("{\"name\":\"Ada\",\"age\":36}\n"))?
+        convert_file(2u64, data_in.clone(), data_out.clone(), "yaml", tools.clone())?
+        let yaml = std.sys.Fs.read(data_out.clone())?
+        assert std.text.from_utf8_lossy(yaml.view_of()).contains("name")
+    }
+}

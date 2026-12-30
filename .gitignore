@@ -1,2 +1,12 @@
-/target
-/.tools/
+.tools/
+.blood/
+/dist/
+/omni-convert
+/omni
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj

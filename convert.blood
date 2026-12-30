@@ -1,0 +1,352 @@
+/// External converters, tool discovery, and the conversion dispatcher.
+namespace omni
+
+pub struct ConvertError {
+    pub message: str,
+}
+
+fn convert_error(message: str) -> ConvertError {
+    ConvertError { message: message.clone() }
+}
+
+pub struct Tools {
+    pub magick: str = ""
+    pub ffmpeg: str = ""
+    pub pandoc: str = ""
+    pub pdftotext: str = ""
+    pub pdf_engine: str = ""
+    pub pdf_engine_name: str = ""
+    pub zenity: str = ""
+}
+
+fn which_one(name: str) -> str needs { std.sys.Host } {
+    std.sys.which(name, .AllowScripts) ?? ""
+}
+
+/// Find the tools once, when the window is created. Empty means "not on PATH".
+pub fn detect_tools() -> Tools needs { std.sys.Host } {
+    let magick_first = which_one("magick")
+    let magick = if magick_first.len > 0 { magick_first } else { which_one("convert") }
+
+    let typst = which_one("typst")
+    let xelatex = which_one("xelatex")
+    let pdflatex = which_one("pdflatex")
+    let lualatex = which_one("lualatex")
+    let engine = if typst.len > 0 { typst.clone() }
+        else if xelatex.len > 0 { xelatex.clone() }
+        else if pdflatex.len > 0 { pdflatex.clone() }
+        else if lualatex.len > 0 { lualatex.clone() }
+        else { "" }
+    let engine_name = if typst.len > 0 { "typst".clone() }
+        else if xelatex.len > 0 { "xelatex".clone() }
+        else if pdflatex.len > 0 { "pdflatex".clone() }
+        else if lualatex.len > 0 { "lualatex".clone() }
+        else { "" }
+
+    Tools {
+        magick: magick,
+        ffmpeg: which_one("ffmpeg"),
+        pandoc: which_one("pandoc"),
+        pdftotext: which_one("pdftotext"),
+        pdf_engine: engine.clone(),
+        pdf_engine_name: engine_name.clone(),
+        zenity: which_one("zenity"),
+    }
+}
+
+fn tail(s: str, max: u64) -> str {
+    if s.len <= max { return s.clone() }
+    let start = std.text.floor_char_boundary(s, s.len - max)
+    s[start..s.len].clone()
+}
+
+fn run_external(cmd: std.sys.Command, label: str) needs { std.sys.Host } fails { ConvertError } {
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        err => fail convert_error("Could not run ${label}: ${err.kind.message()}")
+    }
+    match out.status {
+        .Code { code } => { if code == 0u8 { return } }
+        _ => ()
+    }
+    let stderr = out.stderr.trim()
+    let stdout = out.stdout.trim()
+    let detail = if stderr.len > 0 { stderr } else { stdout }
+    if detail.len > 0 {
+        fail convert_error("${label} failed: …${tail(detail, 1600)}")
+    }
+    fail convert_error("${label} failed with status ${out.status}")
+}
+
+fn require_file(path: str, what: str) needs { std.sys.Host } fails { ConvertError } {
+    let st = try { std.sys.Fs.stat(path)? } catch {
+        _ => fail convert_error("${what} was not found: ${path}")
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        fail convert_error("${what} is not a regular file: ${path}")
+    }
+}
+
+fn ensure_written(path: str, label: str) needs { std.sys.Host } fails { ConvertError } {
+    let st = try { std.sys.Fs.stat(path)? } catch {
+        _ => fail convert_error("${label} reported success but did not write ${path}.")
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        fail convert_error("${label} reported success but ${path} is not a regular file.")
+    }
+}
+
+fn temp_txt_path() -> str needs { std.sys.Host } {
+    let name = "omni-convert-"
+    name.push_u64(std.sys.Process.pid().to_u64())
+    name.push(".txt")
+    std.path.join(std.sys.temp_dir(), name)
+}
+
+pub fn convert_file(page: u64, input: str, output: str, out_ext: str, tools: Tools) needs { std.sys.Host } fails { ConvertError } {
+    if input == output {
+        fail convert_error("Input and output are the same file — choose another name or format.")
+    }
+    require_file(input, "The input")?
+    if page == 0u64 {
+        convert_image(input, output, out_ext, tools)?
+        return
+    }
+    if page == 1u64 {
+        convert_audio(input, output, out_ext, tools)?
+        return
+    }
+    convert_text(input, output, out_ext, tools)?
+}
+
+fn convert_image(input: str, output: str, out_ext: str, tools: Tools) needs { std.sys.Host } fails { ConvertError } {
+    if tools.magick.len == 0 {
+        fail convert_error("ImageMagick was not found — install ImageMagick to convert images.")
+    }
+    let in_ext = ext_of(input)
+    let multi_input = in_ext == "gif" || in_ext == "webp" || in_ext == "pdf" || in_ext == "tif" || in_ext == "tiff"
+    let multi_output = out_ext == "gif" || out_ext == "webp" || out_ext == "tiff"
+    let first_frame = multi_input && !multi_output
+    let source = if first_frame { "${input}[0]" } else { input.clone() }
+
+    let cmd = std.sys.command(tools.magick.clone())
+    if in_ext == "pdf" || in_ext == "svg" {
+        std.sys.arg(mut cmd, "-density")
+        std.sys.arg(mut cmd, "150")
+    }
+    std.sys.arg(mut cmd, source)
+    std.sys.arg(mut cmd, "-auto-orient")
+    if out_ext == "jpg" || out_ext == "webp" {
+        std.sys.arg(mut cmd, "-quality")
+        std.sys.arg(mut cmd, "90")
+    } else if out_ext == "avif" || out_ext == "heic" {
+        std.sys.arg(mut cmd, "-quality")
+        std.sys.arg(mut cmd, "80")
+    } else if out_ext == "png" {
+        std.sys.arg(mut cmd, "-define")
+        std.sys.arg(mut cmd, "png:compression-level=9")
+    } else if out_ext == "ico" {
+        std.sys.arg(mut cmd, "-define")
+        std.sys.arg(mut cmd, "icon:auto-resize=256,128,64,48,32,16")
+    } else if out_ext == "tiff" {
+        std.sys.arg(mut cmd, "-compress")
+        std.sys.arg(mut cmd, "LZW")
+    }
+    std.sys.arg(mut cmd, output.clone())
+    run_external(cmd, "ImageMagick")?
+    ensure_written(output, "ImageMagick")?
+}
+
+fn convert_audio(input: str, output: str, out_ext: str, tools: Tools) needs { std.sys.Host } fails { ConvertError } {
+    if tools.ffmpeg.len == 0 {
+        fail convert_error("FFmpeg was not found — install FFmpeg to convert audio.")
+    }
+    let cmd = std.sys.command(tools.ffmpeg.clone())
+    std.sys.arg(mut cmd, "-hide_banner")
+    std.sys.arg(mut cmd, "-nostdin")
+    std.sys.arg(mut cmd, "-y")
+    std.sys.arg(mut cmd, "-i")
+    std.sys.arg(mut cmd, input.clone())
+    std.sys.arg(mut cmd, "-map")
+    std.sys.arg(mut cmd, "0:a:0")
+    std.sys.arg(mut cmd, "-vn")
+    std.sys.arg(mut cmd, "-map_metadata")
+    std.sys.arg(mut cmd, "0")
+    if out_ext == "mp3" {
+        std.sys.arg(mut cmd, "-codec:a")
+        std.sys.arg(mut cmd, "libmp3lame")
+        std.sys.arg(mut cmd, "-q:a")
+        std.sys.arg(mut cmd, "2")
+        std.sys.arg(mut cmd, "-id3v2_version")
+        std.sys.arg(mut cmd, "3")
+    } else if out_ext == "wav" {
+        std.sys.arg(mut cmd, "-codec:a")
+        std.sys.arg(mut cmd, "pcm_s16le")
+    } else if out_ext == "flac" {
+        std.sys.arg(mut cmd, "-codec:a")
+        std.sys.arg(mut cmd, "flac")
+    } else if out_ext == "ogg" {
+        std.sys.arg(mut cmd, "-codec:a")
+        std.sys.arg(mut cmd, "libvorbis")
+        std.sys.arg(mut cmd, "-q:a")
+        std.sys.arg(mut cmd, "5")
+    } else if out_ext == "opus" {
+        std.sys.arg(mut cmd, "-codec:a")
+        std.sys.arg(mut cmd, "libopus")
+        std.sys.arg(mut cmd, "-b:a")
+        std.sys.arg(mut cmd, "128k")
+    } else if out_ext == "m4a" {
+        std.sys.arg(mut cmd, "-codec:a")
+        std.sys.arg(mut cmd, "aac")
+        std.sys.arg(mut cmd, "-b:a")
+        std.sys.arg(mut cmd, "192k")
+    } else if out_ext == "aac" {
+        std.sys.arg(mut cmd, "-codec:a")
+        std.sys.arg(mut cmd, "aac")
+        std.sys.arg(mut cmd, "-b:a")
+        std.sys.arg(mut cmd, "192k")
+        std.sys.arg(mut cmd, "-f")
+        std.sys.arg(mut cmd, "adts")
+    } else {
+        fail convert_error("Audio output '.${out_ext}' is not implemented.")
+    }
+    std.sys.arg(mut cmd, output.clone())
+    run_external(cmd, "FFmpeg")?
+    ensure_written(output, "FFmpeg")?
+}
+
+pub fn pick_file(title: str, zenity: str) -> Option<str> needs { std.sys.Host } fails { ConvertError } {
+    if zenity.len == 0 {
+        fail convert_error("zenity was not found — install zenity to browse for files.")
+    }
+    let cmd = std.sys.command(zenity.clone())
+    std.sys.arg(mut cmd, "--file-selection")
+    std.sys.arg(mut cmd, "--title=${title}")
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        err => fail convert_error("Could not run zenity: ${err.kind.message()}")
+    }
+    match out.status {
+        .Code { code } => {
+            if code == 0u8 {
+                let path = out.stdout.trim()
+                if path.len == 0 { return .None }
+                return .Some(path.clone())
+            }
+            if code == 1u8 { return .None }
+        }
+        _ => ()
+    }
+    let detail = out.stderr.trim()
+    if detail.len > 0 { fail convert_error("File dialog failed: ${tail(detail, 800)}") }
+    fail convert_error("The file dialog did not return a path.")
+}
+
+pub fn pick_save(title: str, zenity: str, default_path: str) -> Option<str> needs { std.sys.Host } fails { ConvertError } {
+    if zenity.len == 0 {
+        fail convert_error("zenity was not found — install zenity to choose an output file.")
+    }
+    let cmd = std.sys.command(zenity.clone())
+    std.sys.arg(mut cmd, "--file-selection")
+    std.sys.arg(mut cmd, "--save")
+    std.sys.arg(mut cmd, "--confirm-overwrite")
+    std.sys.arg(mut cmd, "--title=${title}")
+    std.sys.arg(mut cmd, "--filename=${default_path}")
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        err => fail convert_error("Could not run zenity: ${err.kind.message()}")
+    }
+    match out.status {
+        .Code { code } => {
+            if code == 0u8 {
+                let path = out.stdout.trim()
+                if path.len == 0 { return .None }
+                return .Some(path.clone())
+            }
+            if code == 1u8 { return .None }
+        }
+        _ => ()
+    }
+    let detail = out.stderr.trim()
+    if detail.len > 0 { fail convert_error("Save dialog failed: ${tail(detail, 800)}") }
+    fail convert_error("The save dialog did not return a path.")
+}
+
+fn convert_text(input: str, output: str, out_ext: str, tools: Tools) needs { std.sys.Host } fails { ConvertError } {
+    let in_ext = ext_of(input)
+    let kind = text_kind(input)
+    if kind == 2u64 {
+        if !is_data_ext(out_ext) {
+            fail convert_error("Choose an output format from structured data (JSON, YAML, TOML, CSV or TSV).")
+        }
+        convert_data(input, output, in_ext, out_ext)?
+        return
+    }
+    if kind == 1u64 {
+        if !is_doc_ext(out_ext) {
+            fail convert_error("Choose an output format from documents (TXT, Markdown, HTML, DOCX, ODT, RTF, EPUB or PDF).")
+        }
+        convert_document(input, output, in_ext, out_ext, tools)?
+        return
+    }
+    fail convert_error("Unsupported text input: choose a document or a structured-data file.")
+}
+
+fn convert_document(input: str, output: str, in_ext: str, out_ext: str, tools: Tools) needs { std.sys.Host } fails { ConvertError } {
+    if tools.pandoc.len == 0 {
+        fail convert_error("Pandoc was not found — install Pandoc to convert documents.")
+    }
+    if in_ext == "pdf" {
+        if out_ext == "pdf" {
+            fail convert_error("PDF to PDF is not a conversion — choose another output format.")
+        }
+        if tools.pdftotext.len == 0 {
+            fail convert_error("pdftotext was not found — install Poppler (poppler-utils) to read PDF text.")
+        }
+        if out_ext == "txt" {
+            let cmd = std.sys.command(tools.pdftotext.clone())
+            std.sys.arg(mut cmd, "-layout")
+            std.sys.arg(mut cmd, "-enc")
+            std.sys.arg(mut cmd, "UTF-8")
+            std.sys.arg(mut cmd, input.clone())
+            std.sys.arg(mut cmd, output.clone())
+            run_external(cmd, "pdftotext")?
+            ensure_written(output, "pdftotext")?
+            return
+        }
+        let temp = temp_txt_path()
+        let extract = std.sys.command(tools.pdftotext.clone())
+        std.sys.arg(mut extract, "-layout")
+        std.sys.arg(mut extract, "-enc")
+        std.sys.arg(mut extract, "UTF-8")
+        std.sys.arg(mut extract, input.clone())
+        std.sys.arg(mut extract, temp.clone())
+        defer { let _ = try std.sys.Fs.remove(temp.clone()) }
+        run_external(extract, "pdftotext")?
+        run_pandoc(tools.clone(), temp.clone(), output.clone(), out_ext)?
+        return
+    }
+    run_pandoc(tools, input, output, out_ext)?
+}
+
+fn run_pandoc(tools: Tools, input: str, output: str, out_ext: str) needs { std.sys.Host } fails { ConvertError } {
+    if tools.pandoc.len == 0 {
+        fail convert_error("Pandoc was not found — install Pandoc to convert documents.")
+    }
+    let cmd = std.sys.command(tools.pandoc.clone())
+    std.sys.arg(mut cmd, input.clone())
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, output.clone())
+    if out_ext == "html" {
+        std.sys.arg(mut cmd, "--standalone")
+    } else if out_ext == "pdf" {
+        if tools.pdf_engine.len == 0 {
+            fail convert_error("PDF output needs a PDF engine — install Typst (recommended) or a TeX engine.")
+        }
+        let engine_flag = "--pdf-engine=${tools.pdf_engine}"
+        std.sys.arg(mut cmd, engine_flag)
+        std.sys.arg(mut cmd, "--standalone")
+    }
+    if out_ext == "txt" || out_ext == "md" {
+        std.sys.arg(mut cmd, "--wrap=none")
+    }
+    run_external(cmd, "Pandoc")?
+    ensure_written(output, "Pandoc")?
+}

@@ -1,0 +1,429 @@
+namespace omni
+
+@derive(Copy, Eq)
+enum StatusKind { Info, Success, Error }
+
+struct TabState {
+    input: str = ""
+    formats: Vec<str> = []
+    exts: Vec<str> = []
+    format_ix: u64 = 0
+    status: str = ""
+    status_kind: StatusKind = .Info
+}
+
+enum Msg {
+    Tab(u64)
+    SetInput(str)
+    Browse
+    ToggleFormat
+    PickFormat(u64)
+    Convert
+    RunConvert
+}
+
+struct State {
+    page: u64 = 0
+    tab: TabState = TabState {}
+    format_open: bool = false
+    busy: bool = false
+    tools: Tools = Tools {}
+    pending_page: u64 = 0
+    pending_input: str = ""
+    pending_output: str = ""
+    pending_ext: str = ""
+    pending_label: str = ""
+}
+
+fn success_color() -> ui.Color { ui.Color.from_rgb(0x34d399u32, 1.0) }
+fn error_color() -> ui.Color { ui.Color.from_rgb(0xf87171u32, 1.0) }
+fn warning_color() -> ui.Color { ui.Color.from_rgb(0xfbbf24u32, 1.0) }
+
+fn app_theme() -> ui.Theme {
+    ui.Theme {
+        bg: ui.Color.from_rgb(0x0c0c0fu32, 1.0),
+        surface: ui.Color.from_rgb(0x16161au32, 1.0),
+        border: ui.Color.from_rgb(0x2a2a33u32, 1.0),
+        text: ui.Color.from_rgb(0xf4f4f5u32, 1.0),
+        muted: ui.Color.from_rgb(0xa1a1aau32, 1.0),
+        subtle: ui.Color.from_rgb(0x71717au32, 1.0),
+        accent: ui.Color.from_rgb(0xf43f5eu32, 1.0),
+    }
+}
+
+fn tab_for_page(page: u64) -> TabState {
+    if page == 0u64 {
+        return TabState { formats: image_labels(), exts: image_exts() }
+    }
+    if page == 1u64 {
+        return TabState { formats: audio_labels(), exts: audio_exts() }
+    }
+    TabState {}
+}
+
+fn can_convert(s: State) -> bool {
+    if s.busy { return false }
+    if s.tools.zenity.len == 0 { return false }
+    if s.tab.input.trim().len == 0 { return false }
+    if s.tab.formats.len() == 0 || s.tab.format_ix >= s.tab.formats.len() { return false }
+    if s.page == 0u64 { return s.tools.magick.len > 0 }
+    if s.page == 1u64 { return s.tools.ffmpeg.len > 0 }
+    let kind = text_kind(s.tab.input)
+    if kind == 2u64 { return true }
+    if kind == 1u64 {
+        if s.tools.pandoc.len == 0 { return false }
+        if ext_of(s.tab.input) == "pdf" && s.tools.pdftotext.len == 0 { return false }
+        return true
+    }
+    false
+}
+
+fn tool_status(s: State) -> (str, bool) {
+    let tools = s.tools.clone()
+    if s.page == 0u64 {
+        let line = if tools.magick.len > 0 { "ImageMagick ready." } else { "ImageMagick missing — image conversion is disabled." }
+        let ready = tools.magick.len > 0
+        if tools.zenity.len == 0 {
+            return ("${line} · File picker: zenity missing", false)
+        }
+        return (line, ready)
+    }
+    if s.page == 1u64 {
+        let line = if tools.ffmpeg.len > 0 { "FFmpeg ready." } else { "FFmpeg missing — audio conversion is disabled." }
+        let ready = tools.ffmpeg.len > 0
+        if tools.zenity.len == 0 {
+            return ("${line} · File picker: zenity missing", false)
+        }
+        return (line, ready)
+    }
+    let line = if tools.pandoc.len > 0 { "Pandoc ready" } else { "Pandoc missing" }
+    line.push(" · ")
+    if tools.pdf_engine.len > 0 {
+        line.push("PDF writer: ")
+        line.push(tools.pdf_engine_name.clone())
+    } else {
+        line.push("PDF writer: missing")
+    }
+    line.push(" · ")
+    if tools.pdftotext.len > 0 {
+        line.push("PDF input ready")
+    } else {
+        line.push("PDF input missing")
+    }
+    line.push(" · Structured data: built in")
+    let ready = tools.pandoc.len > 0 && tools.pdf_engine.len > 0 && tools.pdftotext.len > 0
+    if tools.zenity.len == 0 {
+        line.push(" · File picker: zenity missing")
+        return (line, false)
+    }
+    (line, ready)
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = app_theme()
+    let root_style = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(24.0) })
+    let brand_style = v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let tag_style = v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD), color: .Some(t.subtle) })
+    let hero_style = v.style(ui.Style { font: ui.Font.sized(30.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let sub_style = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let label_style = v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD), color: .Some(t.subtle) })
+    let hint_style = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.subtle) })
+    let to_style = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(t.muted) })
+    let footer_style = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_REGULAR), color: .Some(t.subtle) })
+    let field_style = v.style(ui.Style {
+        pad: ui.Insets.xy(12.0, 7.0)
+        radius: 8.0
+        bg: .Some(t.bg)
+        border_w: 1.0
+        border: .Some(t.border)
+        color: .Some(t.text)
+        caret_ink: .Some(t.accent)
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+    })
+    let card_style = v.style(ui.Style {
+        pad: ui.Insets.all(20.0)
+        radius: 14.0
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.border)
+        shadow_blur: 28.0
+        shadow_dy: 10.0
+        shadow_alpha: 0.18
+    })
+    let rule_style = v.style(ui.Style { bg: .Some(t.border) })
+
+    v.col("root", ui.Box { h: .Fill, gap: 16.0, style: root_style }) { mut v =>
+        v.row("brand", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            v.rect("mark", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 20.0 }, style: v.style(ui.Style { radius: 3.0, bg: .Some(t.accent) }) })
+            v.text("name", "Omni Convert", brand_style)
+            v.space()
+            v.text("tag", "LOCAL ONLY", tag_style)
+        }
+
+        ui.kit.segments(mut v, "tabs", ["Images", "Audio", "Text & data"], s.page, 360.0, .Dark, |i| .Tab(i))
+
+        v.rect("rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_style })
+
+        v.col("hero", ui.Box { gap: 5.0 }) { mut v =>
+            v.text("title", page_title(s.page), hero_style)
+            v.text("subtitle", page_subtitle(s.page), sub_style)
+        }
+
+        v.col("card", ui.Box { style: card_style, gap: 14.0 }) { mut v =>
+            v.text("input-label", "INPUT FILE", label_style)
+            v.row("input-row", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                v.col("field-wrap", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                    v.field("path", input_placeholder(s.page), s.tab.input, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 38.0 }, style: field_style }, |move text| .SetInput(move text))
+                }
+                ui.kit.button(
+                    mut v,
+                    "browse",
+                    "Browse…",
+                    ui.kit.ButtonStyle { kind: .Secondary, disabled: s.busy || s.tools.zenity.len == 0 },
+                    .Dark,
+                    .Browse,
+                )
+            }
+            v.text("input-hint", "Click Browse or paste a path. The file is checked when you convert.", hint_style)
+
+            v.rect("sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_style })
+
+            v.row("controls", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                v.text("to-label", "Convert to", to_style)
+                let trigger_style = v.style(ui.Style {
+                    pad: ui.Insets { left: 10.0, top: 8.0, right: 30.0, bottom: 8.0 }
+                    radius: 8.0
+                    bg: .Some(t.bg)
+                    hover_bg: .Some(ui.Color.from_rgb(0x1d1d24u32, 1.0))
+                    pressed_bg: .Some(ui.Color.from_rgb(0x24242du32, 1.0))
+                    border_w: 1.0
+                    border: .Some(t.border)
+                    color: .Some(t.text)
+                    font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+                })
+                let chevron_wrap_style = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: 10.0, bottom: 0.0 } })
+                let menu_style = v.style(ui.Style {
+                    pad: ui.Insets.all(4.0)
+                    radius: 8.0
+                    border_w: 1.0
+                    bg: .Some(t.surface)
+                    border: .Some(t.border)
+                    shadow_blur: 12.0
+                    shadow_dy: 4.0
+                    shadow_alpha: 0.24
+                    overlay: true
+                    blocks_input: false
+                })
+                let placeholder = if s.tab.formats.len() == 0 { "Choose a file first" } else { "Choose a format" }
+                let selected_label = if s.tab.format_ix < s.tab.formats.len() { s.tab.formats[s.tab.format_ix].clone() } else { placeholder.clone() }
+                v.col("select-wrap", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                    v.stack("trigger", ui.Box { h: .Fixed { pt: 34.0 } }) { mut v =>
+                        v.button_box("action", selected_label, .Fill, .Fill, trigger_style, .ToggleFormat)
+                        v.row("chev-wrap", ui.Box { h: .Fill, w: .Fill, align: .Center, justify: .End, style: chevron_wrap_style }) { mut v =>
+                            v.decorative()
+                            v.canvas("chev", ui.Size { w: 10.0, h: 6.0 }) { mut c, _ =>
+                                c.tri_solid(ui.canvas.Pt.new(0.0, 0.0), ui.canvas.Pt.new(10.0, 0.0), ui.canvas.Pt.new(5.0, 6.0), t.muted, 0u32)
+                            }
+                        }
+                    }
+                    if s.format_open && s.tab.formats.len() > 0 {
+                        v.col("menu", ui.Box { h: .Hug, gap: 2.0, style: menu_style }) { mut v =>
+                            for i in 0..s.tab.formats.len() {
+                                let is_sel = s.tab.format_ix == i
+                                let item_style = v.style(ui.Style {
+                                    font: ui.Font.sized(12.5, if is_sel { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })
+                                    pad: ui.Insets.xy(8.0, 5.0)
+                                    radius: 6.0
+                                    bg: .Some(if is_sel { t.accent.with_alpha(0.22) } else { ui.Color.clear() })
+                                    color: .Some(t.text)
+                                })
+                                v.row_ix(i, ui.Box { h: .Fixed { pt: 26.0 } }) { mut v =>
+                                    v.button_box("item", s.tab.formats[i], .Fill, .Fill, item_style, .PickFormat(i))
+                                }
+                            }
+                        }
+                    }
+                }
+                ui.kit.button(
+                    mut v,
+                    "convert",
+                    "Convert…",
+                    ui.kit.ButtonStyle { kind: .Primary, disabled: !can_convert(s) },
+                    .Dark,
+                    .Convert,
+                )
+            }
+
+            let status_color = match s.tab.status_kind {
+                .Success => success_color(),
+                .Error => error_color(),
+                .Info => t.muted,
+            }
+            let status_style = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(status_color) })
+            v.text("status", s.tab.status, status_style)
+        }
+
+        v.spacer("grow", .Fill, .Fill)
+
+        let (tools_line, tools_ready) = tool_status(s)
+        let tools_style = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(if tools_ready { t.muted } else { warning_color() }) })
+        let dot_style = v.style(ui.Style { radius: 4.0, bg: .Some(if tools_ready { success_color() } else { warning_color() }) })
+        v.row("tools", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.rect("dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot_style })
+            v.text("tools-text", tools_line, tools_style)
+        }
+
+        v.row("footer", ui.Box { justify: .Center }) { mut v =>
+            v.text("footer-text", "All conversions run locally on this machine.", footer_style)
+        }
+    }
+}
+
+fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Host } {
+    match msg {
+        .Tab(i) => {
+            if s.busy || i > 2u64 { return cmds }
+            s.page = i
+            s.tab = tab_for_page(i)
+            s.format_open = false
+        }
+        .SetInput(text) => {
+            if s.busy { return cmds }
+            s.tab.input = text
+            s.format_open = false
+            s.tab.status = ""
+            s.tab.status_kind = .Info
+            if s.page == 2u64 {
+                if s.tab.input.trim().len == 0 {
+                    s.tab.formats = []
+                    s.tab.exts = []
+                    s.tab.format_ix = 0
+                } else {
+                    let choice = text_choice(
+                        s.tab.input,
+                        s.tools.pandoc.len > 0,
+                        s.tools.pdftotext.len > 0,
+                        s.tools.pdf_engine.len > 0,
+                    )
+                    let labels = choice.labels
+                    let exts = choice.exts
+                    let message = choice.error
+                    s.tab.formats = labels
+                    s.tab.exts = exts
+                    s.tab.format_ix = 0
+                    if message.len > 0 {
+                        s.tab.status = message
+                        s.tab.status_kind = .Error
+                    }
+                }
+            }
+        }
+        .Browse => {
+            if s.busy || s.tools.zenity.len == 0 { return cmds }
+            let picked = try {
+                pick_file(picker_title(s.page), s.tools.zenity.clone())?
+            } catch {
+                err => {
+                    s.tab.status = err.message
+                    s.tab.status_kind = .Error
+                    return cmds
+                }
+            }
+            match picked {
+                .Some(path) => cmds.send(.SetInput(move path)),
+                .None => ()
+            }
+        }
+        .ToggleFormat => {
+            if s.busy || s.tab.formats.len() == 0 { return cmds }
+            s.format_open = !s.format_open
+        }
+        .PickFormat(i) => {
+            if s.busy { return cmds }
+            if i < s.tab.formats.len() { s.tab.format_ix = i }
+            s.format_open = false
+        }
+        .Convert => {
+            if s.busy { return cmds }
+            if !can_convert(s) {
+                if s.tab.status.len == 0 {
+                    s.tab.status = "Choose a file and a destination first."
+                    s.tab.status_kind = .Error
+                }
+                return cmds
+            }
+            let label = s.tab.formats[s.tab.format_ix].clone()
+            let ext = s.tab.exts[s.tab.format_ix].clone()
+            let input = s.tab.input.clone()
+            let suggested = default_output(input.clone(), ext.clone())
+            let saved = try {
+                pick_save("Save converted file", s.tools.zenity.clone(), suggested)?
+            } catch {
+                err => {
+                    s.tab.status = err.message
+                    s.tab.status_kind = .Error
+                    return cmds
+                }
+            }
+            let path = match saved {
+                .Some(path) => path,
+                .None => return cmds,
+            }
+            let output = ensure_ext(path, ext.clone())
+            if output == input {
+                s.tab.status = "Choose a different output name — the input and output are the same file."
+                s.tab.status_kind = .Error
+                return cmds
+            }
+            s.pending_page = s.page
+            s.pending_input = input
+            s.pending_output = output
+            s.pending_ext = ext
+            s.tab.status = "Converting to ${label}…"
+            s.tab.status_kind = .Info
+            s.pending_label = label
+            s.format_open = false
+            s.busy = true
+            cmds.after(std.time.millis(40), .RunConvert)
+        }
+        .RunConvert => {
+            if !s.busy { return cmds }
+            let result = try {
+                convert_file(
+                    s.pending_page,
+                    s.pending_input.clone(),
+                    s.pending_output.clone(),
+                    s.pending_ext.clone(),
+                    s.tools.clone(),
+                )?
+            } catch {
+                err => {
+                    s.tab.status = err.message
+                    s.tab.status_kind = .Error
+                    s.busy = false
+                    s.pending_input = ""
+                    s.pending_output = ""
+                    s.pending_ext = ""
+                    s.pending_label = ""
+                    return cmds
+                }
+            }
+            s.tab.status = "Saved ${s.pending_output}"
+            s.tab.status_kind = .Success
+            s.busy = false
+            s.pending_input = ""
+            s.pending_output = ""
+            s.pending_ext = ""
+            s.pending_label = ""
+        }
+    }
+    move cmds
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let tools = detect_tools()
+        let state = State { tools: tools.clone(), tab: tab_for_page(0u64) }
+        provide { ui.WindowHost } { ui.run("Omni Convert", 880.0, 660.0, state, draw, on) }
+    }
+}

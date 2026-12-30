@@ -1,0 +1,13 @@
+// Built by scripts/build.sh inside a pinned Blood 0.0.26 workspace.
+// ui, yaml, toml and csv resolve as local workspace members there.
+Package {
+    name: "omni"
+    version: "0.1.0"
+    entry: "omni.main"
+    deps: [
+        Dep { name: "ui", allow_ffi: true },
+        Dep { name: "yaml" },
+        Dep { name: "toml" },
+        Dep { name: "csv" },
+    ]
+}
